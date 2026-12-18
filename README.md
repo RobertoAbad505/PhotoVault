@@ -43,7 +43,9 @@ To start the local web interface:
 python3 run.py --web
 ```
 
-The page opens at `http://127.0.0.1:8765`. Enter one folder or file path per line; mounted disks can be scanned by their mount paths. The scan and its results stay in memory until you start another scan or close the app. The browser interface shows previews when Pillow can decode a format, and you can download the current report as JSON.
+The page opens at `http://127.0.0.1:8765`. Choose source folders with the native folder picker or enter one path per line; mounted disks work by their mount paths. The optional path memory stores source and destination paths in this browser profile. Scans and plans stay in memory until you start another scan or close the app. The browser interface shows previews when Pillow can decode a format, and you can download the current report as JSON.
+
+Choose **Prepare an import plan** to select an output folder, filter by file type, and choose which copy to import from each exact-duplicate group. The preview preserves each source folder and its relative subfolders. **Delete source files after import** marks selected files as candidates for the OS Trash after a later import is successfully verified. The current version only previews this plan; it does not copy or move files.
 
 For camera RAW previews, install the optional decoder set:
 
