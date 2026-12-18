@@ -1,6 +1,7 @@
 """Local-only API and static web front end for PhotoVault."""
 
 import threading
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List
@@ -11,8 +12,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from photovault.core import analyze_locations, build_report
+from photovault.core import analyze_locations, build_import_plan, build_report
 from photovault.core.models import AnalysisResult
+from photovault.platform.folder_dialog import select_folder
 from photovault.web.preview import PreviewUnavailable, render_preview
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -45,6 +47,13 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 class ScanRequest(BaseModel):
     locations: List[str] = Field(min_items=1, max_items=32)
+
+
+class ImportPlanRequest(BaseModel):
+    destination: str
+    extensions: List[str] = Field(default_factory=list)
+    preferred_files: Dict[int, int] = Field(default_factory=dict)
+    delete_after_import: bool = False
 
 
 def _scan_in_background(scan_id: str, locations: List[str]) -> None:
@@ -96,6 +105,17 @@ def _require_scan(scan_id: str) -> AnalysisResult:
 @app.get("/")
 def home() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/api/dialog/folder")
+def folder_dialog(kind: str) -> Dict[str, Any]:
+    if kind not in {"source", "destination"}:
+        raise HTTPException(status_code=422, detail="kind must be source or destination")
+    try:
+        selected_path = select_folder(kind)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        raise HTTPException(status_code=501, detail=str(error)) from error
+    return {"path": selected_path, "cancelled": selected_path is None}
 
 
 @app.post("/api/scans", status_code=202)
@@ -162,6 +182,48 @@ def scan_report(scan_id: str) -> Dict[str, Any]:
         if CURRENT_SCAN["id"] != scan_id or CURRENT_SCAN["report"] is None:
             raise HTTPException(status_code=404, detail="Scan report is not ready")
         return CURRENT_SCAN["report"]
+
+
+@app.post("/api/scans/{scan_id}/import-plan")
+def create_import_plan(scan_id: str, request: ImportPlanRequest) -> Dict[str, Any]:
+    result = _require_scan(scan_id)
+    try:
+        return build_import_plan(
+            result,
+            destination=request.destination,
+            extensions=request.extensions,
+            preferred_files=request.preferred_files,
+            delete_after_import=request.delete_after_import,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.delete("/api/scans/{scan_id}")
+def clear_scan(scan_id: str) -> Dict[str, str]:
+    with STATE_LOCK:
+        if CURRENT_SCAN["id"] != scan_id:
+            raise HTTPException(status_code=404, detail="Scan not found")
+        if CURRENT_SCAN["status"] == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for the scan to finish before clearing it",
+            )
+        CURRENT_SCAN.update(
+            {
+                "id": None,
+                "status": "idle",
+                "stage": None,
+                "files_scanned": 0,
+                "hash_candidates": 0,
+                "hash_total": 0,
+                "current_path": None,
+                "result": None,
+                "report": None,
+                "error": None,
+            }
+        )
+    return {"status": "cleared"}
 
 
 @app.get("/api/scans/{scan_id}/groups/{group_index}/files/{file_index}/preview")

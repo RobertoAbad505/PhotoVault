@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import socket
 import sys
 import threading
 import webbrowser
@@ -66,6 +67,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except ImportError:
             print(
                 "Install the web dependencies with: pip install -r requirements.txt",
+                file=sys.stderr,
+            )
+            return 1
+
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as port_check:
+                port_check.bind(("127.0.0.1", args.port))
+        except OSError:
+            suggested_port = 8766 if args.port == 65535 else args.port + 1
+            print(
+                "Port {} is already in use. Stop the existing PhotoVault server "
+                "with Ctrl+C in its terminal, or start this one with --port {}.".format(
+                    args.port, suggested_port
+                ),
                 file=sys.stderr,
             )
             return 1

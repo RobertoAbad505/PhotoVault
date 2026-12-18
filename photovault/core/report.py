@@ -1,6 +1,8 @@
 """JSON serialization for a portable, reviewable scan report."""
 
 import json
+from collections import defaultdict
+from pathlib import Path
 from typing import Any, Dict
 
 from photovault.core.models import AnalysisResult
@@ -13,6 +15,11 @@ def build_report(result: AnalysisResult) -> Dict[str, Any]:
         group.size * max(0, len(group.files) - 1)
         for group in result.duplicate_groups
     )
+    file_types = defaultdict(lambda: {"count": 0, "total_bytes": 0})
+    for item in result.scan.files:
+        extension = Path(item.path).suffix.lower() or "(no extension)"
+        file_types[extension]["count"] += 1
+        file_types[extension]["total_bytes"] += item.size
     return {
         "report_version": 1,
         "scan": {
@@ -27,6 +34,10 @@ def build_report(result: AnalysisResult) -> Dict[str, Any]:
             "hash_issues": [
                 {"path": issue.path, "message": issue.message}
                 for issue in result.hash_issues
+            ],
+            "file_types": [
+                {"extension": extension, **stats}
+                for extension, stats in sorted(file_types.items())
             ],
         },
         "duplicates": {
