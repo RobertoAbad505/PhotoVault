@@ -1,169 +1,146 @@
+"""Command-line front end for PhotoVault's read-only first milestone."""
+
+import argparse
+import json
 import sys
-from Pipeline.orchestrator import PipelineOrchestrator
+import threading
+import webbrowser
+from pathlib import Path
+from typing import Optional, Sequence
 
-PICTURES_DIR = "/Users/RobertoAbad/Pictures"
-
-
-# --------------------------------------------------
-# UI helpers
-# --------------------------------------------------
-
-def print_banner():
-    print("\n" + "=" * 50)
-    print("📸  PhotoVault")
-    print("Gestor inteligente de fotos y duplicados")
-    print("=" * 50)
+from photovault.core import analyze_locations, build_report
 
 
-def print_menu():
-    print("""
-1️⃣  Limpieza guiada (recomendada)
-2️⃣  Escanear y generar reporte
-3️⃣  Detectar duplicados (sin eliminar)
-4️⃣  About PhotoVault
-5️⃣  Salir
-""")
+def _format_bytes(value: int) -> str:
+    amount = float(value)
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if amount < 1024 or unit == "PB":
+            return "{} {}".format(round(amount, 2), unit)
+        amount /= 1024
+    return "{} B".format(value)
 
 
-def print_about():
-    print("""
-📸 PhotoVault
-------------------------------------------
-Herramienta de organización y limpieza
-de archivos multimedia.
-
-✔ Detección segura de duplicados
-✔ Organización por Año / Mes / RAW
-✔ Reportes detallados
-✔ Arquitectura desacoplada
-
-Autor: Roberto Abad Ramirez
-📧 roberto.rmzabad@gmail.com
-📱 +52 442 333 0132
-🔗 linkedin.com/in/robertoabad95
-💻 github.com/RobertoAbad505   
-Proyecto educativo y profesional
-------------------------------------------
-""")
-
-
-# --------------------------------------------------
-# Event handler
-# --------------------------------------------------
-
-def console_event_handler(event: dict):
-    event_type = event.get("type")
-
-    if event_type == "pipeline_started":
-        print("\n🚀 Pipeline iniciado\n")
-
-    elif event_type == "step_started":
-        print(f"\n▶️ Iniciando paso: {event['step']}")
-
-    elif event_type == "step_completed":
-        print(f"✅ Paso completado: {event['step']}")
-
-    elif event_type == "scan_progress":
-        print(
-            f"📂 Escaneados: {event['processed']} | "
-            f"Válidos: {event['accepted']}",
-            end="\r"
+def make_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Scan selected folders or files and report exact duplicates. "
+            "PhotoVault does not move or delete files."
         )
-
-    elif event_type == "duplicate_progress":
-        print(
-            f"🔍 Procesados: {event['processed']} | "
-            f"Únicos: {event['unique']} | "
-            f"Duplicados: {event['duplicates']}",
-            end="\r"
-        )
-
-    elif event_type == "duplicates_report_ready":
-        report = event["report"]
-        print("\n\n📊 REPORTE DE DUPLICADOS")
-        print("-" * 50)
-        print(f"Total archivos : {report['total_files']}")
-        print(f"Total tamaño   : {report['total_size'] / (1024**3):.2f} GB")
-
-    elif event_type == "pipeline_completed":
-        print("\n🎉 Pipeline completado con éxito\n")
-
-    elif event_type == "hash_error":
-        print(f"\n⚠️ Error leyendo {event['path']}")
-
-    elif event_type == "organize_error":
-        print(f"\n❌ Error moviendo {event['source']}")
-
-
-# --------------------------------------------------
-# Pipeline runners
-# --------------------------------------------------
-
-def run_pipeline(mode: str):
-    orchestrator = PipelineOrchestrator(
-        base_dir=PICTURES_DIR,
-        on_event=console_event_handler
     )
+    parser.add_argument(
+        "locations",
+        nargs="*",
+        metavar="PATH",
+        help="One or more folders or files to scan (including mounted drives).",
+    )
+    parser.add_argument(
+        "--json-out",
+        metavar="FILE",
+        help="Write the full machine-readable report to FILE; use - for stdout.",
+    )
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="Start the local web interface instead of scanning in the terminal.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Local web interface port (default: 8765).",
+    )
+    return parser
 
-    pipeline = orchestrator.run(mode=mode)
 
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = make_parser().parse_args(argv)
+    if args.web:
+        if args.locations:
+            make_parser().error("do not pass PATH arguments when using --web")
+        if args.json_out:
+            make_parser().error("--json-out cannot be used with --web")
+        if not 1 <= args.port <= 65535:
+            make_parser().error("--port must be between 1 and 65535")
+        try:
+            import uvicorn
+        except ImportError:
+            print(
+                "Install the web dependencies with: pip install -r requirements.txt",
+                file=sys.stderr,
+            )
+            return 1
+
+        url = "http://127.0.0.1:{}/".format(args.port)
+        threading.Timer(1.0, webbrowser.open, args=(url,)).start()
+        uvicorn.run("photovault.web.app:app", host="127.0.0.1", port=args.port)
+        return 0
+
+    if not args.locations:
+        make_parser().error("provide at least one PATH, or use --web")
     try:
-        for step in pipeline:
-            if step == "await_decision_scan":
-                input("\n📊 Escaneo completo. ENTER para continuar...")
-
-            elif step == "await_decision_delete":
-                confirm = input(
-                    "\n⚠️ ¿Eliminar duplicados? (yes/no): "
-                )
-                if confirm.lower() != "yes":
-                    print("❎ Eliminación cancelada.")
-                    break
-
-            elif step == "await_decision_organize":
-                confirm = input(
-                    "\n📁 ¿Organizar por Año/Mes/RAW? (yes/no): "
-                )
-                if confirm.lower() != "yes":
-                    print("❎ Organización cancelada.")
-                    break
-
+        result = analyze_locations(args.locations)
     except KeyboardInterrupt:
-        print("\n⛔ Proceso interrumpido.")
-        sys.exit(1)
+        print("Scan cancelled. No files were changed.", file=sys.stderr)
+        return 130
 
+    report = build_report(result)
+    scan = report["scan"]
+    duplicates = report["duplicates"]
 
-# --------------------------------------------------
-# Main loop
-# --------------------------------------------------
+    summary_stream = sys.stderr if args.json_out == "-" else sys.stdout
+    print("PhotoVault read-only scan", file=summary_stream)
+    print("Locations: {}".format(len(scan["roots"])), file=summary_stream)
+    for root in scan["roots"]:
+        print("  {}".format(root), file=summary_stream)
+    print(
+        "Files scanned: {} ({})".format(
+            scan["files_scanned"], _format_bytes(scan["total_bytes"])
+        ),
+        file=summary_stream,
+    )
+    print("Duplicate groups: {}".format(duplicates["group_count"]), file=summary_stream)
+    print("Extra copies: {}".format(duplicates["extra_copies"]), file=summary_stream)
+    print(
+        "Potentially reclaimable: {}".format(
+            _format_bytes(duplicates["potentially_reclaimable_bytes"])
+        ),
+        file=summary_stream,
+    )
+    print(
+        "Scan complete: {}".format(
+            "yes" if scan["complete"] else "no; review issues"
+        ),
+        file=summary_stream,
+    )
+    for index, group in enumerate(result.duplicate_groups, 1):
+        print(
+            "\nGroup {} ({}; SHA-256 {})".format(
+                index, _format_bytes(group.size), group.sha256
+            ),
+            file=summary_stream,
+        )
+        for item in group.files:
+            print("  {}".format(item.path), file=summary_stream)
 
-def main():
-    while True:
-        print_banner()
-        print_menu()
-
-        option = input("Selecciona una opción: ").strip()
-
-        if option == "1":
-            run_pipeline(mode="guided")
-
-        elif option == "2":
-            run_pipeline(mode="scan_only")
-
-        elif option == "3":
-            run_pipeline(mode="duplicates_only")
-
-        elif option == "4":
-            print_about()
-            input("\nENTER para volver al menú...")
-
-        elif option == "5":
-            print("\n👋 Hasta luego")
-            sys.exit(0)
-
+    if args.json_out:
+        output = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+        if args.json_out == "-":
+            print(output, end="")
         else:
-            print("\n❌ Opción inválida")
+            target = Path(args.json_out).expanduser()
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(output, encoding="utf-8")
+                print("JSON report: {}".format(target.resolve()), file=summary_stream)
+            except OSError as error:
+                print("Could not write JSON report: {}".format(error), file=sys.stderr)
+                return 1
+
+    for issue in scan["issues"] + scan["hash_issues"]:
+        print("Issue: {}: {}".format(issue["path"], issue["message"]), file=sys.stderr)
+
+    return 0 if scan["complete"] else 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

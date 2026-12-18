@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101315">
+  <title>PhotoVault · Duplicate review</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="PhotoVault home">
+        <span class="brand-mark">PV</span>
+        <span>PhotoVault</span>
+      </a>
+      <div class="sidebar-label">WORKSPACE</div>
+      <div class="side-item active"><span class="side-icon">▦</span> Duplicate review</div>
+      <div class="sidebar-note">
+        <span class="status-dot"></span>
+        Local session only
+        <p>Scans stay in memory and clear when this app closes.</p>
+      </div>
+      <div class="sidebar-bottom">PHOTOGRAPHER’S TOOLKIT<br><span>READ ONLY · NO FILE CHANGES</span></div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div class="breadcrumb">Workspace <span>/</span> Duplicate review</div>
+        <div class="local-chip"><span></span> Running on this computer</div>
+      </header>
+
+      <section class="intro">
+        <div class="eyebrow">PHOTO LIBRARY ANALYSIS</div>
+        <h1>Review duplicate images</h1>
+        <p>Scan folders or mounted drives, then review exact matches visually. PhotoVault never changes your files.</p>
+      </section>
+
+      <section class="scan-panel panel">
+        <div class="panel-heading">
+          <div>
+            <div class="section-kicker">NEW SCAN</div>
+            <h2>Choose what to scan</h2>
+          </div>
+          <span class="read-only-badge">READ ONLY</span>
+        </div>
+        <label for="locations">Folder or file paths <span>· one per line</span></label>
+        <textarea id="locations" rows="2" spellcheck="false" placeholder="/Volumes/Photo Archive\n/Volumes/Backup/Photos"></textarea>
+        <div class="scan-actions">
+          <div class="input-help">Mounted disks work like regular folders. All file formats, including camera RAW, are included.</div>
+          <button id="scan-button" class="primary-button"><span class="button-icon">⌕</span> Start scan</button>
+        </div>
+        <div id="scan-status" class="scan-status" aria-live="polite" hidden>
+          <div class="spinner"></div>
+          <div class="status-copy"><strong id="status-title">Scanning files…</strong><span id="status-detail">Preparing scan</span></div>
+          <div class="progress-count" id="progress-count">0 files</div>
+        </div>
+      </section>
+
+      <section id="results" hidden>
+        <div id="incomplete-banner" class="incomplete-banner" hidden>
+          <strong>Scan incomplete.</strong> Some folders or files could not be checked. Review the issues before relying on these duplicate totals.
+        </div>
+        <div class="metrics-grid">
+          <article class="metric-card"><span class="metric-label">FILES SCANNED</span><strong id="metric-files">—</strong><span id="metric-total-size" class="metric-foot">— total data</span></article>
+          <article class="metric-card"><span class="metric-label">DUPLICATE GROUPS</span><strong id="metric-groups">—</strong><span class="metric-foot">exact content matches</span></article>
+          <article class="metric-card"><span class="metric-label">EXTRA COPIES</span><strong id="metric-copies">—</strong><span class="metric-foot">beyond one per group</span></article>
+          <article class="metric-card savings"><span class="metric-label">POTENTIAL SPACE SAVED</span><strong id="metric-savings">—</strong><span class="metric-foot">if extra copies are removed</span></article>
+        </div>
+
+        <section class="interpretation panel">
+          <div class="interpret-icon">i</div>
+          <div><strong>How to read this report</strong><p>Each group contains files with identical bytes. “Extra copies” assumes you keep one file in each group. Potential space saved is an estimate; this report does not recommend which copy to keep or remove.</p></div>
+          <button id="download-report" class="secondary-button" type="button">↓ <span>Download report</span></button>
+        </section>
+
+        <div class="results-heading">
+          <div><div class="section-kicker">MATCHES</div><h2>Duplicate groups <span id="group-count-label"></span></h2></div>
+          <div class="filter-wrap"><label for="format-filter">Format</label><select id="format-filter"><option value="all">All formats</option></select><label for="sort-filter">Sort</label><select id="sort-filter"><option value="largest">Largest first</option><option value="smallest">Smallest first</option></select></div>
+        </div>
+        <div id="groups-list" class="groups-list"></div>
+        <div id="empty-state" class="empty-state" hidden><div class="empty-icon">✓</div><h3>No exact duplicates found</h3><p>All scanned files had unique content.</p></div>
+        <section id="issues-panel" class="issues-panel panel" hidden><h3>Scan issues</h3><p>These paths could not be checked:</p><ul id="issues-list"></ul></section>
+      </section>
+      <footer>PhotoVault · Your files remain on your drives · Exact duplicate detection uses SHA-256</footer>
+    </main>
+  </div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
