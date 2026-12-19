@@ -1,6 +1,7 @@
 """Build and execute a verified, reviewable photo import plan."""
 
 import hashlib
+import errno
 import os
 import re
 import shutil
@@ -135,6 +136,7 @@ def build_import_plan(
     preferred_files: Optional[Dict[int, int]] = None,
     delete_after_import: bool = False,
     import_name: str = "",
+    allow_in_place: bool = False,
 ) -> Dict[str, Any]:
     """Create a dry run. It reads metadata and hashes sources, but writes nothing."""
     if not result.scan.files:
@@ -147,9 +149,13 @@ def build_import_plan(
     if destination_path.exists() and not destination_path.is_dir():
         raise ValueError("The destination exists and is not a folder")
     roots = list(dict.fromkeys(Path(raw).resolve(strict=False) for raw in result.scan.roots))
-    for root in roots:
-        if _is_within(destination_path, root) or _is_within(root, destination_path):
-            raise ValueError("The destination and a source location cannot contain one another")
+    if allow_in_place:
+        if len(roots) != 1 or destination_path != roots[0] or not roots[0].is_dir():
+            raise ValueError("In-place organization requires one scanned source folder as its destination")
+    else:
+        for root in roots:
+            if _is_within(destination_path, root) or _is_within(root, destination_path):
+                raise ValueError("Import destination must be separate from the source. For in-place cleanup, choose the in-place organization workflow.")
 
     allowed = {value.lower() for value in extensions} if extensions is not None else None
     included = lambda item: allowed is None or _extension(item.path) in allowed
@@ -271,6 +277,7 @@ def build_import_plan(
             except OSError:
                 destination_already_verified = False
         items.append({"source": source, "destination": str(target), "size_bytes": item.size,
+                      "modified_ns": item.modified_ns,
                       "sha256": expected_hash,
                       "category": category, "format": extension, "associated_media": matched_media,
                       "metadata_source": metadata_source, "duplicate_group": group_index,
@@ -288,12 +295,170 @@ def build_import_plan(
             "skipped_duplicate_sources": skipped, "plan_only": True}
 
 
+def _tagged_duplicate_target(target_folder: Path, source: str, occupied: Set[str]) -> Path:
+    source_path = Path(source)
+    stem = source_path.stem
+    if not re.search(r"(?i)__duplicate(?:_\d+)?$", stem):
+        stem += "__DUPLICATE"
+    candidate = target_folder / (stem + source_path.suffix)
+    original = candidate
+    index = 2
+    while str(candidate).casefold() in occupied:
+        candidate = original.with_name("{}_{:d}{}".format(original.stem, index, original.suffix))
+        index += 1
+    occupied.add(str(candidate).casefold())
+    return candidate
+
+
+def build_organization_plan(
+    result: AnalysisResult,
+    source: str,
+    destination: Optional[str] = None,
+    extensions: Optional[Iterable[str]] = None,
+    preferred_files: Optional[Dict[int, int]] = None,
+    delete_duplicates: bool = False,
+    import_name: str = "",
+) -> Dict[str, Any]:
+    """Preview an in-place organization or an organized copy. This never writes files."""
+    source_path = Path(source).expanduser().resolve(strict=True)
+    roots = list(dict.fromkeys(Path(raw).resolve(strict=False) for raw in result.scan.roots))
+    if len(roots) != 1 or roots[0] != source_path or not source_path.is_dir():
+        raise ValueError("Folder organization needs a scan of exactly one source folder")
+    destination_path = Path(destination or source).expanduser().resolve(strict=False)
+    in_place = destination_path == source_path
+
+    plan = build_import_plan(
+        result,
+        destination=str(destination_path),
+        extensions=extensions,
+        preferred_files=preferred_files,
+        delete_after_import=False,
+        import_name=import_name,
+        allow_in_place=in_place,
+    )
+    selected_items = {item["source"]: item for item in plan["items"]}
+    scanned_by_path = {item.path: item for item in result.scan.files}
+    duplicate_extras = [
+        {**entry, "modified_ns": scanned_by_path[entry["source"]].modified_ns}
+        for entry in plan["skipped_duplicate_sources"]
+    ]
+    path_key = lambda value: os.path.normcase(str(value)).casefold()
+    moving_sources = set()
+    if in_place:
+        moving_sources = {
+            path_key(item["source"]) for item in selected_items.values()
+            if item["source"] != item["destination"]
+        }
+        moving_sources.update(path_key(entry["source"]) for entry in duplicate_extras)
+
+    occupied = {path_key(Path(item["destination"])) for item in selected_items.values()}
+    selected_destinations = set(occupied)
+    already_tagged_targets: Set[str] = set()
+    if in_place:
+        for duplicate in duplicate_extras:
+            keeper = selected_items.get(duplicate["same_as"])
+            if keeper is None:
+                continue
+            source_file = Path(duplicate["source"])
+            candidate = Path(keeper["destination"]).parent / source_file.name
+            if candidate == source_file and path_key(candidate) not in selected_destinations \
+                    and re.search(r"(?i)__duplicate(?:_\d+)?$", source_file.stem):
+                key = path_key(candidate)
+                already_tagged_targets.add(key)
+                occupied.add(key)
+    actions: List[Dict[str, Any]] = []
+    for item in plan["items"]:
+        destination = Path(item["destination"])
+        source_file = Path(item["source"])
+        action = ("already_organized" if destination == source_file else "move") if in_place else "copy"
+        conflict = (destination.exists() or destination.is_symlink()) and destination != source_file \
+            and path_key(destination) not in moving_sources if in_place else item["destination_conflict"]
+        actions.append({**item, "action": action, "destination_conflict": conflict})
+
+    tagged_count = 0
+    trash_candidates: List[str] = []
+    for duplicate in duplicate_extras:
+        source_file = Path(duplicate["source"])
+        keeper = selected_items.get(duplicate["same_as"])
+        if keeper is None:
+            raise ValueError("Could not find the selected keeper for duplicate {}".format(source_file))
+        if delete_duplicates:
+            actions.append({
+                **duplicate,
+                "destination": None,
+                "size_bytes": duplicate["size_bytes"],
+                "sha256": keeper["sha256"],
+                "category": _category(str(source_file)),
+                "format": _extension(str(source_file)),
+                "metadata_source": "exact_duplicate_of_keeper",
+                "action": "trash_duplicate",
+                "destination_conflict": False,
+            })
+            trash_candidates.append(str(source_file))
+            continue
+        target_folder = Path(keeper["destination"]).parent
+        existing_tagged_target = target_folder / source_file.name
+        target = existing_tagged_target if existing_tagged_target == source_file and path_key(existing_tagged_target) in already_tagged_targets else \
+            _tagged_duplicate_target(target_folder, str(source_file), occupied)
+        duplicate_destination_verified = False
+        if not in_place and target.exists() and target.is_file() and not target.is_symlink():
+            try:
+                duplicate_destination_verified = _sha256(str(target)) == keeper["sha256"]
+            except OSError:
+                duplicate_destination_verified = False
+        conflict = (
+            (target.exists() or target.is_symlink()) and path_key(target) not in moving_sources
+            if in_place else (target.exists() or target.is_symlink()) and not duplicate_destination_verified
+        )
+        actions.append({
+            **duplicate,
+            "destination": str(target),
+            "sha256": keeper["sha256"],
+            "category": _category(str(source_file)),
+            "format": _extension(str(source_file)),
+            "metadata_source": "exact_duplicate_of_keeper",
+            "action": ("already_tagged_duplicate" if target == source_file else "tag_duplicate") if in_place else "copy_duplicate_tag",
+            "destination_conflict": conflict,
+            "destination_already_verified": duplicate_destination_verified,
+        })
+        tagged_count += 1
+
+    actions.sort(key=lambda item: (item["source"].casefold(), item["action"]))
+    operation_count = sum(item["action"] in {"move", "tag_duplicate", "copy", "copy_duplicate_tag"} for item in actions)
+    already_organized = sum(item["action"] in {"already_organized", "already_tagged_duplicate"} for item in actions)
+    conflict_count = sum(item["destination_conflict"] for item in actions)
+    return {
+        "mode": "organize-in-place" if in_place else "organize-copy",
+        "source": str(source_path),
+        "destination": str(destination_path),
+        "organization": plan["organization"],
+        "import_name": import_name.strip(),
+        "delete_duplicates": bool(delete_duplicates),
+        "scan_files": plan["scan_files"],
+        "filtered_out_files": plan["filtered_out_files"],
+        "files_to_import": operation_count,
+        "files_to_organize": operation_count,
+        "bytes_to_import": sum(item["size_bytes"] for item in actions if item["action"] in {"move", "tag_duplicate", "copy", "copy_duplicate_tag"}),
+        "duplicate_sources_avoided": len(duplicate_extras),
+        "duplicate_extras_tagged": tagged_count if not delete_duplicates else 0,
+        "duplicate_extras_to_trash": len(trash_candidates),
+        "already_organized": already_organized if in_place else 0,
+        "destination_conflicts": conflict_count,
+        "source_trash_candidates": trash_candidates,
+        "items": actions,
+        "skipped_duplicate_sources": duplicate_extras,
+        "plan_only": True,
+    }
+
+
 def execute_import(
     plan: Dict[str, Any],
     confirm_trash: bool = False,
     on_progress: Optional[Callable[[str, int, int, str], None]] = None,
 ) -> Dict[str, Any]:
     """Copy and verify all planned files, then optionally send source files to OS Trash."""
+    if plan.get("mode") in {"organize-in-place", "organize-copy"}:
+        raise ValueError("Use the organization executor for organization plans")
     if plan.get("destination_conflicts"):
         raise ValueError("Destination conflicts must be resolved before importing; PhotoVault will not overwrite files")
     if plan.get("delete_after_import") and not confirm_trash:
@@ -382,3 +547,228 @@ def execute_import(
                 os.unlink(temp_name)
             except OSError:
                 pass
+
+
+def _move_without_overwrite(source: Path, destination: Path) -> None:
+    """Move a file without replacing a path that appeared after planning."""
+    try:
+        os.link(str(source), str(destination), follow_symlinks=False)
+    except FileExistsError:
+        raise
+    except OSError as error:
+        unsupported_link_errors = {
+            errno.EXDEV, errno.EPERM, errno.EACCES, getattr(errno, "ENOTSUP", errno.EINVAL),
+            getattr(errno, "EOPNOTSUPP", getattr(errno, "ENOTSUP", errno.EINVAL)),
+        }
+        if error.errno not in unsupported_link_errors:
+            raise
+        try:
+            with source.open("rb") as input_file, destination.open("xb") as output_file:
+                shutil.copyfileobj(input_file, output_file, CHUNK_SIZE)
+            shutil.copystat(source, destination, follow_symlinks=False)
+        except Exception:
+            try:
+                destination.unlink()
+            except OSError:
+                pass
+            raise
+    try:
+        source.unlink()
+    except Exception:
+        try:
+            destination.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def execute_organization_plan(
+    plan: Dict[str, Any],
+    confirm_trash: bool = False,
+    on_progress: Optional[Callable[[str, int, int, str], None]] = None,
+) -> Dict[str, Any]:
+    """Apply a reviewed in-place plan with source checks and staged moves."""
+    if plan.get("mode") != "organize-in-place":
+        raise ValueError("Only in-place organization plans can be applied")
+    if plan.get("destination_conflicts"):
+        raise ValueError("Resolve destination conflicts before organizing; PhotoVault will not overwrite files")
+    if plan.get("delete_duplicates") and not confirm_trash:
+        raise ValueError("Confirm sending duplicate extras to the system Trash")
+
+    root = Path(plan["source"]).expanduser().resolve(strict=True)
+    if not root.is_dir() or root != Path(plan["destination"]).expanduser().resolve(strict=True):
+        raise ValueError("The source folder changed; rebuild the in-place organization plan")
+    items = plan.get("items", [])
+    actions = [item for item in items if item.get("action") in {"move", "tag_duplicate", "trash_duplicate"}]
+    verification_items = [item for item in items if item.get("action") in {
+        "move", "tag_duplicate", "trash_duplicate", "already_organized", "already_tagged_duplicate"
+    }]
+    if not verification_items:
+        raise ValueError("The organization plan contains no files to apply")
+
+    def progress(stage: str, completed: int, total: int, path: str) -> None:
+        if on_progress:
+            on_progress(stage, completed, total, path)
+
+    moving_sources = {os.path.normcase(item["source"]).casefold() for item in actions}
+    sources_seen = set()
+    destinations_seen = set()
+    for index, item in enumerate(verification_items, 1):
+        source = Path(item["source"]).expanduser().resolve(strict=False)
+        progress("Verifying files", index - 1, len(verification_items), str(source))
+        if not _is_within(source, root) or source == root:
+            raise ValueError("A planned source is outside the selected folder: {}".format(source))
+        source_key = os.path.normcase(str(source)).casefold()
+        if source_key in sources_seen:
+            raise ValueError("The plan contains a source file more than once: {}".format(source))
+        sources_seen.add(source_key)
+        try:
+            if source.is_symlink() or not source.is_file():
+                raise ValueError("Source is no longer a regular file: {}".format(source))
+            if _signature(str(source)) != (item["size_bytes"], item["modified_ns"]):
+                raise ValueError("Source changed since plan was created: {}".format(source))
+            if _sha256(str(source)) != item["sha256"]:
+                raise ValueError("Source content changed since plan was created: {}".format(source))
+        except OSError as error:
+            raise ValueError("Could not verify source file {}: {}".format(source, error)) from error
+        if item["action"] in {"move", "tag_duplicate"}:
+            destination = Path(item["destination"]).expanduser().resolve(strict=False)
+            destination_key = os.path.normcase(str(destination)).casefold()
+            if not _is_within(destination, root):
+                raise ValueError("A planned destination is outside the selected folder: {}".format(destination))
+            if destination_key in destinations_seen:
+                raise ValueError("The plan sends multiple files to the same destination: {}".format(destination))
+            destinations_seen.add(destination_key)
+            if (destination.exists() or destination.is_symlink()) and destination != source \
+                    and destination_key not in moving_sources:
+                raise ValueError("Destination appeared or changed after plan was created: {}".format(destination))
+        progress("Verifying files", index, len(verification_items), str(source))
+
+    if not actions:
+        return {"status": "complete", "moved_files": [], "tagged_duplicates": [],
+                "trashed_duplicates": [], "already_organized": len(verification_items),
+                "trash_errors": [], "recovery_folder": None}
+
+    staging = Path(tempfile.mkdtemp(prefix=".photovault-staging-", dir=str(root)))
+    staged: Dict[str, Path] = {}
+    committed: List[Dict[str, Any]] = []
+    moved: List[str] = []
+    tagged: List[str] = []
+    trashed: List[str] = []
+    trash_errors: List[Dict[str, str]] = []
+    try:
+        for index, item in enumerate(actions, 1):
+            source = Path(item["source"])
+            progress("Staging planned changes", index - 1, len(actions), str(source))
+            if source.is_symlink() or _signature(str(source)) != (item["size_bytes"], item["modified_ns"]):
+                raise ValueError("Source changed immediately before organization: {}".format(source))
+            stage_folder = staging / "{:08d}".format(index)
+            stage_folder.mkdir()
+            stage_path = stage_folder / source.name
+            os.replace(str(source), str(stage_path))
+            staged[item["source"]] = stage_path
+            if stage_path.is_symlink() or not stage_path.is_file() or _sha256(str(stage_path)) != item["sha256"]:
+                raise ValueError("Staged file failed verification: {}".format(source))
+            progress("Staging planned changes", index, len(actions), item["source"])
+
+        final_actions = [item for item in actions if item["action"] != "trash_duplicate"]
+        for index, item in enumerate(final_actions, 1):
+            destination = Path(item["destination"])
+            progress("Organizing files", index - 1, len(final_actions), str(destination))
+            planned_parent = destination.parent.resolve(strict=False)
+            if not _is_within(planned_parent, root):
+                raise ValueError("Destination folder resolves outside the selected folder: {}".format(destination.parent))
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            resolved_parent = destination.parent.resolve(strict=True)
+            if not _is_within(resolved_parent, root):
+                raise ValueError("Destination folder resolves outside the selected folder: {}".format(destination.parent))
+            _move_without_overwrite(staged[item["source"]], destination)
+            committed.append(item)
+            try:
+                staged[item["source"]].parent.rmdir()
+            except OSError:
+                pass
+            if _sha256(str(destination)) != item["sha256"]:
+                raise ValueError("Organized file failed verification: {}".format(destination))
+            if item["action"] == "tag_duplicate":
+                tagged.append(str(destination))
+            else:
+                moved.append(str(destination))
+            progress("Organizing files", index, len(final_actions), str(destination))
+
+        # All keepers and renamed duplicates are now verified in place.
+        trash_actions = [item for item in actions if item["action"] == "trash_duplicate"]
+        for index, item in enumerate(trash_actions, 1):
+            staged_path = staged[item["source"]]
+            progress("Sending verified duplicates to system Trash", index - 1, len(trash_actions), item["source"])
+            try:
+                if _sha256(str(staged_path)) != item["sha256"]:
+                    raise ValueError("Duplicate changed before Trash cleanup")
+                send2trash(str(staged_path))
+                trashed.append(item["source"])
+                try:
+                    staged_path.parent.rmdir()
+                except OSError:
+                    pass
+                staged.pop(item["source"], None)
+            except Exception as error:
+                trash_errors.append({"path": item["source"], "error": str(error)})
+            progress("Sending verified duplicates to system Trash", index, len(trash_actions), item["source"])
+    except Exception as error:
+        rollback_errors = []
+        for item in reversed(committed):
+            destination = Path(item["destination"])
+            original = Path(item["source"])
+            try:
+                _move_without_overwrite(destination, original)
+                try:
+                    staged[item["source"]].parent.rmdir()
+                except OSError:
+                    pass
+                staged.pop(item["source"], None)
+            except Exception as rollback_error:
+                rollback_errors.append("{}: {}".format(original, rollback_error))
+        for source_text, staged_path in list(staged.items()):
+            source = Path(source_text)
+            try:
+                source.parent.mkdir(parents=True, exist_ok=True)
+                _move_without_overwrite(staged_path, source)
+                staged_path.parent.rmdir()
+                staged.pop(source_text, None)
+            except Exception as rollback_error:
+                rollback_errors.append("{}: {}".format(source, rollback_error))
+        for folder in staging.iterdir():
+            if folder.is_dir():
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass
+        recovery = str(staging) if any(staging.iterdir()) else None
+        if recovery is None:
+            staging.rmdir()
+        detail = "Organization stopped and changes were rolled back: {}".format(error)
+        if rollback_errors:
+            detail += ". Manual recovery is needed ({}). Recovery folder: {}".format(
+                "; ".join(rollback_errors), recovery or "none; review the listed file locations"
+            )
+        raise RuntimeError(detail) from error
+
+    for folder in staging.iterdir():
+        if folder.is_dir():
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+    recovery = str(staging) if any(staging.iterdir()) else None
+    if recovery is None:
+        staging.rmdir()
+    progress("Organization complete", len(verification_items), len(verification_items), "")
+    return {
+        "status": "complete",
+        "moved_files": moved,
+        "tagged_duplicates": tagged,
+        "trashed_duplicates": trashed,
+        "already_organized": sum(item["action"] in {"already_organized", "already_tagged_duplicate"} for item in verification_items),
+        "trash_errors": trash_errors,
+        "recovery_folder": recovery,
+    }

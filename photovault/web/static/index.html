@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#101315">
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=1">
   <title>PhotoVault · Duplicate review</title>
-  <link rel="stylesheet" href="/static/styles.css?v=4">
+  <link rel="stylesheet" href="/static/styles.css?v=10">
 </head>
 <body>
   <div class="app-shell">
@@ -34,21 +34,23 @@
       <section class="intro">
         <div class="eyebrow">PHOTO LIBRARY ANALYSIS</div>
         <h1>Review duplicate images</h1>
-        <p>Scan folders or mounted drives, review exact matches, then import selected files into an organized library.</p>
+        <p>Scan folders or mounted drives, review exact matches, then preview an in-place cleanup or an organized copy.</p>
       </section>
 
       <section class="scan-panel panel">
         <div class="panel-heading">
           <div>
             <div class="section-kicker">NEW SCAN</div>
-            <h2>Choose what to scan</h2>
+            <h2 id="scan-panel-heading">Choose what to scan</h2>
           </div>
-          <span class="read-only-badge">SCAN ONLY</span>
+          <span id="workflow-safety-badge" class="read-only-badge">SCAN ONLY</span>
         </div>
+        <div id="scan-settings-content">
         <label for="workflow-mode">Workflow</label>
         <select id="workflow-mode" class="workflow-select">
           <option value="report">Generate report only</option>
-          <option value="import">Prepare an import plan</option>
+          <option value="import">Import to a new destination</option>
+          <option value="organize">Organize and clean this folder in place</option>
         </select>
         <label for="locations">Folder or file paths <span>· one per line</span></label>
         <div class="path-actions">
@@ -60,25 +62,42 @@
           <label><input id="remember-paths" type="checkbox" checked> Remember paths in this browser</label>
           <span>Stored only in this browser profile</span>
         </div>
-        <div id="destination-controls" class="destination-controls" hidden>
-          <label for="destination-path">Final destination folder</label>
+        <div id="destination-picker-controls" class="destination-controls" hidden>
+          <label for="destination-path">Destination folder <span>· must be separate from the source folder</span></label>
           <div class="destination-entry">
             <input id="destination-path" type="text" spellcheck="false" placeholder="Choose or enter a destination folder">
             <button id="choose-destination-folder" class="secondary-button" type="button">Choose destination</button>
           </div>
-          <label for="import-name" class="import-name-label">Import name <span>· used when camera metadata is missing</span></label>
+        </div>
+        <div id="import-name-controls" class="destination-controls" hidden>
+          <label for="import-name" class="import-name-label"><span id="import-name-title">Import name</span> <span id="import-name-help">· used when camera metadata is missing</span></label>
           <input id="import-name" type="text" maxlength="100" placeholder="e.g. HikeInOrizaba">
+        </div>
+        <div id="destination-controls" class="destination-controls" hidden>
           <label class="delete-after-option"><input id="delete-after-import" type="checkbox"> Delete source files after import</label>
           <p class="safety-note">Sources move to the system Trash only after every imported copy is verified. Filtered files stay in place.</p>
+        </div>
+        <div id="in-place-controls" class="destination-controls" hidden>
+          <p id="in-place-source-label" class="in-place-source-label">This workflow organizes files inside the selected source folder.</p>
+          <label class="delete-after-option"><input id="delete-duplicate-files" type="checkbox"> Send duplicate extras to Trash</label>
+          <p class="safety-note">When unchecked, duplicate extras are kept and tagged with __DUPLICATE for review. This is a dry run; this step will not change files.</p>
         </div>
         <div class="scan-actions">
           <div class="input-help">Mounted disks work like regular folders. Photos, RAW, video, audio, documents, and sidecars are scanned; common OS clutter such as .DS_Store is ignored.</div>
           <button id="scan-button" class="primary-button"><span class="button-icon">⌕</span> Start scan</button>
         </div>
+        </div>
         <div id="scan-status" class="scan-status" aria-live="polite" hidden>
           <div class="spinner"></div>
           <div class="status-copy"><strong id="status-title">Scanning files…</strong><span id="status-detail">Preparing scan</span></div>
           <div class="progress-count" id="progress-count">0 files</div>
+        </div>
+        <div id="scan-complete-summary" class="scan-complete-summary" hidden>
+          <span id="scan-summary-text">Scan complete</span>
+          <div>
+            <button id="new-scan" class="secondary-button" type="button">New scan</button>
+            <button id="edit-scan-settings" class="secondary-button" type="button">Change settings</button>
+          </div>
         </div>
       </section>
 
@@ -104,22 +123,26 @@
 
         <section id="import-plan-panel" class="import-plan-panel panel" hidden>
           <div class="panel-heading">
-            <div><div class="section-kicker">IMPORT PREVIEW</div><h2>Review the import plan</h2></div>
+            <div><div id="plan-kicker" class="section-kicker">IMPORT PREVIEW</div><h2 id="plan-heading">Review the import plan</h2></div>
             <span class="read-only-badge">REVIEW FIRST</span>
           </div>
           <p class="plan-intro">Photos, video, and audio go to year/month/camera. Documents and other files go to no-multimedia/format while preserving source subfolders. Matching sidecars stay beside their media. Exact duplicates are imported once; selected formats alone are considered for import and source cleanup.</p>
           <div class="import-filter-heading">File types to include</div>
           <div id="import-type-options" class="import-type-options"></div>
-          <div class="plan-builder-actions">
-            <button id="auto-select-and-build" class="secondary-button" type="button">Auto-select copies &amp; build plan</button>
+          <div id="plan-option-controls" class="plan-option-controls">
+            <label><input id="auto-select-keepers" type="checkbox" checked> Auto-select keepers</label>
+            <label id="dry-run-option" hidden><input id="dry-run-only" type="checkbox"> Dry run only · do not change files</label>
+          </div>
+          <div id="plan-builder-actions" class="plan-builder-actions">
             <button id="build-import-plan" class="primary-button" type="button">Build dry-run import plan</button>
           </div>
           <p class="auto-select-note">Automatic selection favors original-looking filenames and paths outside backup folders. Review or change every keeper choice before importing.</p>
+          <div id="plan-build-status" class="plan-build-status" aria-live="polite" hidden></div>
           <div id="import-plan-error" class="plan-error" hidden></div>
           <div id="import-plan-result" class="import-plan-result" hidden>
             <div class="plan-summary-grid">
-              <div><span>FILES TO IMPORT</span><strong id="plan-files">—</strong></div>
-              <div><span>EXACT DUPLICATES SKIPPED</span><strong id="plan-duplicates">—</strong></div>
+              <div><span id="plan-files-label">FILES TO IMPORT</span><strong id="plan-files">—</strong></div>
+              <div><span id="plan-duplicates-label">EXACT DUPLICATES SKIPPED</span><strong id="plan-duplicates">—</strong></div>
               <div><span>FILTERED OUT</span><strong id="plan-filtered">—</strong></div>
               <div><span>DESTINATION CONFLICTS</span><strong id="plan-conflicts">—</strong></div>
             </div>
@@ -131,11 +154,18 @@
             </div>
             <div id="import-execution-controls" class="import-execution-controls">
               <button id="execute-import" class="primary-button" type="button">Import now</button>
-              <span>Copies are verified before source cleanup.</span>
+              <span id="execution-help">Copies are verified before source cleanup.</span>
             </div>
-            <div id="import-execution-status" class="import-execution-status" aria-live="polite" hidden></div>
-            <div id="plan-items-note" class="plan-items-note"></div>
-            <ul id="plan-items" class="plan-items"></ul>
+            <div id="in-place-plan-note" class="plan-trash-summary" hidden>Dry run only. Applying this plan will later show progress for file verification, organization, duplicate handling, and Trash cleanup.</div>
+            <div id="import-execution-status" class="import-execution-status" aria-live="polite" hidden>
+              <strong id="execution-stage">Starting…</strong>
+              <progress id="execution-progress" max="100" value="0"></progress>
+              <span id="execution-detail"></span>
+            </div>
+            <details id="plan-items-details" class="plan-items-details">
+              <summary id="plan-items-note">Planned file operations</summary>
+              <ul id="plan-items" class="plan-items"></ul>
+            </details>
           </div>
         </section>
 
@@ -147,9 +177,13 @@
         <div id="empty-state" class="empty-state" hidden><div class="empty-icon">✓</div><h3>No exact duplicates found</h3><p>All scanned files had unique content.</p></div>
         <section id="issues-panel" class="issues-panel panel" hidden><h3>Scan issues</h3><p>These paths could not be checked:</p><ul id="issues-list"></ul></section>
       </section>
+      <dialog id="media-preview-dialog" class="media-preview-dialog" aria-label="Media preview">
+        <div class="media-preview-heading"><strong id="media-preview-title">Preview</strong><button id="close-media-preview" class="secondary-button" type="button">Close</button></div>
+        <div id="media-preview-content" class="media-preview-content"></div>
+      </dialog>
       <footer>PhotoVault · Imports are verified · Source cleanup uses your system Trash · Exact duplicate detection uses SHA-256</footer>
     </main>
   </div>
-  <script src="/static/app.js?v=4" defer></script>
+  <script src="/static/app.js?v=11" defer></script>
 </body>
 </html>
