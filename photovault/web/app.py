@@ -3,6 +3,7 @@
 import threading
 import subprocess
 import uuid
+import mimetypes
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -12,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from photovault.core import analyze_locations, build_import_plan, build_report, execute_import
+from photovault.core import analyze_locations, build_import_plan, build_organization_plan, build_report, execute_import, execute_organization_plan
 from photovault.core.models import AnalysisResult
 from photovault.platform.folder_dialog import select_folder
 from photovault.web.preview import PreviewUnavailable, render_preview
@@ -62,6 +63,15 @@ class ImportPlanRequest(BaseModel):
 class ImportExecuteRequest(BaseModel):
     plan_id: str
     confirm_trash: bool = False
+
+
+class OrganizationPlanRequest(BaseModel):
+    source: str
+    destination: str = ""
+    extensions: List[str] = Field(default_factory=list)
+    preferred_files: Dict[int, int] = Field(default_factory=dict)
+    delete_duplicates: bool = False
+    import_name: str = ""
 
 
 def _scan_in_background(scan_id: str, locations: List[str]) -> None:
@@ -116,7 +126,13 @@ def _run_import(import_id: str, plan_id: str, confirm_trash: bool) -> None:
             if CURRENT_IMPORT["id"] == import_id:
                 CURRENT_IMPORT.update(stage=stage, completed=completed, total=total, current_path=path)
     try:
-        result = execute_import(IMPORT_PLANS[plan_id], confirm_trash=confirm_trash, on_progress=progress)
+        plan = IMPORT_PLANS[plan_id]
+        if plan.get("mode") == "organize-in-place":
+            result = execute_organization_plan(plan, confirm_trash=confirm_trash, on_progress=progress)
+        elif plan.get("mode") == "organize-copy":
+            raise ValueError("Organized-copy execution is not available yet")
+        else:
+            result = execute_import(plan, confirm_trash=confirm_trash, on_progress=progress)
         with STATE_LOCK:
             if CURRENT_IMPORT["id"] == import_id:
                 CURRENT_IMPORT.update(status="complete", stage="complete", result=result, error=None)
@@ -230,7 +246,31 @@ def create_import_plan(scan_id: str, request: ImportPlanRequest) -> Dict[str, An
         response = {key: value for key, value in plan.items() if key != "_scan_id"}
         response["plan_id"] = plan_id
         return response
-    except ValueError as error:
+    except (ValueError, OSError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/scans/{scan_id}/organization-plan")
+def create_organization_plan(scan_id: str, request: OrganizationPlanRequest) -> Dict[str, Any]:
+    result = _require_scan(scan_id)
+    try:
+        plan = build_organization_plan(
+            result,
+            source=request.source,
+            destination=request.destination or request.source,
+            extensions=request.extensions,
+            preferred_files=request.preferred_files,
+            delete_duplicates=request.delete_duplicates,
+            import_name=request.import_name,
+        )
+        plan_id = uuid.uuid4().hex
+        plan["_scan_id"] = scan_id
+        with STATE_LOCK:
+            IMPORT_PLANS[plan_id] = plan
+        response = {key: value for key, value in plan.items() if key != "_scan_id"}
+        response["plan_id"] = plan_id
+        return response
+    except (ValueError, OSError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
@@ -245,8 +285,33 @@ def start_import(scan_id: str, request: ImportExecuteRequest, background_tasks: 
             raise HTTPException(status_code=404, detail="Import plan not found; build a new plan")
         if plan.get("_scan_id") != scan_id:
             raise HTTPException(status_code=422, detail="Import plan does not belong to this scan")
+        if plan.get("mode") in {"organize-in-place", "organize-copy"}:
+            raise HTTPException(status_code=409, detail="Use the organization execution endpoint for this plan")
         if plan.get("delete_after_import") and not request.confirm_trash:
             raise HTTPException(status_code=422, detail="Confirm moving source files to the system Trash")
+        import_id = uuid.uuid4().hex
+        CURRENT_IMPORT.update(id=import_id, scan_id=scan_id, status="running", stage="starting", completed=0, total=0, current_path=None, result=None, error=None)
+    background_tasks.add_task(_run_import, import_id, request.plan_id, request.confirm_trash)
+    return {"import_id": import_id, "status": "running"}
+
+
+@app.post("/api/scans/{scan_id}/organization-execution", status_code=202)
+def start_organization(scan_id: str, request: ImportExecuteRequest, background_tasks: BackgroundTasks) -> Dict[str, str]:
+    _require_scan(scan_id)
+    with STATE_LOCK:
+        if CURRENT_IMPORT["status"] == "running":
+            raise HTTPException(status_code=409, detail="Another file operation is already running")
+        plan = IMPORT_PLANS.get(request.plan_id)
+        if plan is None:
+            raise HTTPException(status_code=404, detail="Organization plan not found; build a new plan")
+        if plan.get("_scan_id") != scan_id:
+            raise HTTPException(status_code=422, detail="Organization plan does not belong to this scan")
+        if plan.get("mode") != "organize-in-place":
+            raise HTTPException(status_code=409, detail="Only in-place organization can be applied in this version")
+        if plan.get("destination_conflicts"):
+            raise HTTPException(status_code=409, detail="Resolve destination conflicts and rebuild the plan")
+        if plan.get("delete_duplicates") and not request.confirm_trash:
+            raise HTTPException(status_code=422, detail="Confirm sending duplicate extras to the system Trash")
         import_id = uuid.uuid4().hex
         CURRENT_IMPORT.update(id=import_id, scan_id=scan_id, status="running", stage="starting", completed=0, total=0, current_path=None, result=None, error=None)
     background_tasks.add_task(_run_import, import_id, request.plan_id, request.confirm_trash)
@@ -317,4 +382,26 @@ def duplicate_preview(scan_id: str, group_index: int, file_index: int) -> Respon
         content=image_bytes,
         media_type="image/jpeg",
         headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/scans/{scan_id}/groups/{group_index}/files/{file_index}/media")
+def duplicate_media(scan_id: str, group_index: int, file_index: int) -> FileResponse:
+    """Stream a scanned media file to the local browser preview player."""
+    result = _require_scan(scan_id)
+    if group_index < 0 or group_index >= len(result.duplicate_groups):
+        raise HTTPException(status_code=404, detail="Duplicate group not found")
+    group = result.duplicate_groups[group_index]
+    if file_index < 0 or file_index >= len(group.files):
+        raise HTTPException(status_code=404, detail="File in duplicate group not found")
+    source = Path(group.files[file_index].path)
+    if source.is_symlink() or not source.is_file():
+        raise HTTPException(status_code=404, detail="File is no longer available")
+    media_type = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
+    return FileResponse(
+        source,
+        media_type=media_type,
+        filename=source.name,
+        content_disposition_type="inline",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
