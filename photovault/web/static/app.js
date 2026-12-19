@@ -8,6 +8,7 @@ const sortFilter = document.getElementById('sort-filter');
 const workflowMode = document.getElementById('workflow-mode');
 const destinationControls = document.getElementById('destination-controls');
 const destinationInput = document.getElementById('destination-path');
+const importNameInput = document.getElementById('import-name');
 const RAW_EXTENSIONS = new Set(['3fr','arw','cr2','cr3','crw','dcr','dng','erf','fff','iiq','k25','kdc','mef','mos','mrw','nef','nrw','orf','pef','raf','raw','rw2','rwl','sr2','srf','x3f']);
 const PATHS_STORAGE_KEY = 'photovault.dev.paths.v1';
 let activeScanId = null;
@@ -25,7 +26,8 @@ function persistPaths() {
     }
     localStorage.setItem(PATHS_STORAGE_KEY, JSON.stringify({
       locations: locationsInput.value,
-      destination: destinationInput.value
+      destination: destinationInput.value,
+      importName: importNameInput.value
     }));
   } catch (_) {
     // The interface remains usable when browser storage is disabled.
@@ -37,6 +39,7 @@ function restorePaths() {
     const saved = JSON.parse(localStorage.getItem(PATHS_STORAGE_KEY) || '{}');
     if (typeof saved.locations === 'string') locationsInput.value = saved.locations;
     if (typeof saved.destination === 'string') destinationInput.value = saved.destination;
+    if (typeof saved.importName === 'string') importNameInput.value = saved.importName;
   } catch (_) {
     try { localStorage.removeItem(PATHS_STORAGE_KEY); } catch (_) { /* Storage unavailable. */ }
   }
@@ -74,6 +77,7 @@ async function chooseFolder(kind) {
 function invalidatePlan() {
   currentPlan = null;
   document.getElementById('import-plan-result').hidden = true;
+  if (currentReport && workflowMode.value === 'import') renderGroups();
 }
 
 function handleSourcePathsChanged() {
@@ -125,7 +129,8 @@ function fileParts(path) {
   const normalized = path.replace(/\\/g, '/');
   const pieces = normalized.split('/');
   const name = pieces.pop() || path;
-  const extension = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+  const dotIndex = name.lastIndexOf('.');
+  const extension = dotIndex > 0 && dotIndex < name.length - 1 ? name.slice(dotIndex + 1).toLowerCase() : '';
   return { name, parent: pieces.join('/') || normalized, extension };
 }
 
@@ -266,7 +271,10 @@ function renderGroups() {
   visible.sort((a, b) => sortFilter.value === 'largest' ? b.size_bytes - a.size_bytes : a.size_bytes - b.size_bytes);
   groupsList.replaceChildren();
   document.getElementById('empty-state').hidden = visible.length !== 0;
-  visible.forEach((group, visibleIndex) => groupsList.appendChild(makeGroupCard(group, visibleIndex + 1)));
+  const skippedSources = new Set((currentPlan?.skipped_duplicate_sources || []).map(entry => entry.source));
+  const importedSources = new Set((currentPlan?.items || []).map(entry => entry.source));
+  const selectedFormats = new Set([...document.querySelectorAll('#import-type-options input:checked')].map(input => input.value));
+  visible.forEach((group, visibleIndex) => groupsList.appendChild(makeGroupCard(group, visibleIndex + 1, skippedSources, importedSources, selectedFormats)));
 }
 
 function renderImportTypeOptions(fileTypes) {
@@ -291,7 +299,7 @@ function renderImportTypeOptions(fileTypes) {
   });
 }
 
-function makeGroupCard(group, visibleNumber) {
+function makeGroupCard(group, visibleNumber, skippedSources, importedSources, selectedFormats) {
   const card = document.createElement('article');
   card.className = 'group-card';
   const header = document.createElement('div');
@@ -333,7 +341,48 @@ function makeGroupCard(group, visibleNumber) {
 
   const fileCards = document.createElement('div');
   fileCards.className = 'file-cards';
-  group.files.forEach((path, fileIndex) => fileCards.appendChild(makeFileCard(path, group, fileIndex)));
+  group.files.forEach((path, fileIndex) => {
+    const fileCard = makeFileCard(path, group, fileIndex);
+    const skipped = skippedSources.has(path);
+    const imported = importedSources.has(path);
+    const formatIncluded = selectedFormats.has(fileParts(path).extension || '(no extension)');
+    const rememberedIndex = preferredFilesByGroup[group.originalIndex] ?? 0;
+    const preferredIndex = Number.isInteger(rememberedIndex) && rememberedIndex >= 0 && rememberedIndex < group.files.length
+      ? rememberedIndex : 0;
+    const preferred = fileIndex === preferredIndex;
+    if (workflowMode.value === 'import' && skipped) {
+      fileCard.classList.add('is-skipped-duplicate');
+      const badge = document.createElement('span');
+      badge.className = 'duplicate-state-badge';
+      badge.textContent = currentPlan.delete_after_import ? 'DUPLICATE · TRASH AFTER VERIFY' : 'DUPLICATE · NOT IMPORTED';
+      fileCard.querySelector('.preview-wrap').appendChild(badge);
+    } else if (workflowMode.value === 'import' && imported) {
+      fileCard.classList.add('is-import-keeper');
+      const badge = document.createElement('span');
+      badge.className = 'duplicate-state-badge keeper';
+      badge.textContent = 'IMPORT KEEPER';
+      fileCard.querySelector('.preview-wrap').appendChild(badge);
+    } else if (workflowMode.value === 'import' && !preferred) {
+      fileCard.classList.add('is-skipped-duplicate');
+      const badge = document.createElement('span');
+      badge.className = 'duplicate-state-badge';
+      badge.textContent = formatIncluded ? 'DUPLICATE · NOT IN PLAN' : 'DUPLICATE · FORMAT EXCLUDED';
+      fileCard.querySelector('.preview-wrap').appendChild(badge);
+    } else if (workflowMode.value === 'import' && !formatIncluded) {
+      fileCard.classList.add('is-format-excluded');
+      const badge = document.createElement('span');
+      badge.className = 'duplicate-state-badge excluded';
+      badge.textContent = 'FORMAT EXCLUDED · SOURCE STAYS';
+      fileCard.querySelector('.preview-wrap').appendChild(badge);
+    } else if (workflowMode.value === 'import' && preferred && !currentPlan) {
+      fileCard.classList.add('is-import-keeper');
+      const badge = document.createElement('span');
+      badge.className = 'duplicate-state-badge keeper';
+      badge.textContent = 'PREFERRED COPY';
+      fileCard.querySelector('.preview-wrap').appendChild(badge);
+    }
+    fileCards.appendChild(fileCard);
+  });
   card.appendChild(fileCards);
   return card;
 }
@@ -361,11 +410,14 @@ async function buildImportPlan() {
   }
   const preferredFiles = {};
   currentReport.duplicates.groups.forEach((group, groupIndex) => {
-    const selectedIndex = preferredFilesByGroup[groupIndex] || 0;
+    const rememberedIndex = preferredFilesByGroup[groupIndex] ?? 0;
+    const selectedIndex = Number.isInteger(rememberedIndex) && rememberedIndex >= 0 && rememberedIndex < group.files.length
+      ? rememberedIndex : 0;
     const selectedExtension = fileParts(group.files[selectedIndex]).extension || '(no extension)';
-    preferredFiles[groupIndex] = extensions.includes(selectedExtension)
-      ? selectedIndex
-      : group.files.findIndex(path => extensions.includes(fileParts(path).extension || '(no extension)'));
+    const eligibleIndex = group.files.findIndex(path => extensions.includes(fileParts(path).extension || '(no extension)'));
+    if (eligibleIndex >= 0) {
+      preferredFiles[groupIndex] = extensions.includes(selectedExtension) ? selectedIndex : eligibleIndex;
+    }
   });
 
   const button = document.getElementById('build-import-plan');
@@ -379,13 +431,15 @@ async function buildImportPlan() {
         destination: destinationInput.value.trim(),
         extensions,
         preferred_files: preferredFiles,
-        delete_after_import: document.getElementById('delete-after-import').checked
+        delete_after_import: document.getElementById('delete-after-import').checked,
+        import_name: importNameInput.value.trim()
       })
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || 'Could not build the import plan');
     currentPlan = data;
     renderImportPlan(data);
+    renderGroups();
     persistPaths();
   } catch (error) {
     errorBox.textContent = error.message;
@@ -393,6 +447,36 @@ async function buildImportPlan() {
   } finally {
     button.disabled = false;
     button.textContent = 'Build dry-run import plan';
+  }
+}
+
+async function autoSelectPreferredCopies() {
+  const autoButton = document.getElementById('auto-select-and-build');
+  autoButton.disabled = true;
+  autoButton.textContent = 'Selecting copies…';
+  const extensions = new Set([...document.querySelectorAll('#import-type-options input:checked')].map(input => input.value));
+  const duplicateSuffix = /(?:\s+copy(?:\s*\d+)?|\s+duplicate(?:\s*\d+)?|\s*\(\d+\))$/i;
+  const backupPath = /(?:^|[\\/])(?:backup|backups|copy|copies|duplicate|duplicates|mirror|mirrors)(?:[\\/]|$)/i;
+  currentReport.duplicates.groups.forEach((group, groupIndex) => {
+    const choices = group.files.map((path, index) => ({ path, index }))
+      .filter(choice => extensions.has(fileParts(choice.path).extension || '(no extension)'));
+    if (!choices.length) return;
+    choices.sort((left, right) => {
+      const score = path => {
+        const { name, parent } = fileParts(path);
+        const depth = parent.split(/[\\/]/).filter(Boolean).length;
+        return (duplicateSuffix.test(name) ? 1000 : 0) + (backupPath.test(parent) ? 100 : 0) + depth;
+      };
+      return score(left.path) - score(right.path) || left.path.localeCompare(right.path);
+    });
+    preferredFilesByGroup[groupIndex] = choices[0].index;
+  });
+  renderGroups();
+  try {
+    await buildImportPlan();
+  } finally {
+    autoButton.disabled = false;
+    autoButton.textContent = 'Auto-select copies & build plan';
   }
 }
 
@@ -406,11 +490,16 @@ function renderImportPlan(plan) {
   conflictLabel.textContent = plan.destination_conflicts.toLocaleString();
   conflictLabel.classList.toggle('has-conflicts', plan.destination_conflicts > 0);
   document.getElementById('plan-destination-label').textContent = `Destination: ${plan.destination}`;
+  const alreadyPresent = plan.items.filter(item => item.destination_already_verified).length;
+  document.getElementById('plan-existing-summary').textContent = `${alreadyPresent.toLocaleString()} destination files already exist with matching content and will count as verified copies.`;
+  const executeButton = document.getElementById('execute-import');
+  executeButton.disabled = plan.destination_conflicts > 0 || plan.items.length === 0;
+  executeButton.textContent = plan.destination_conflicts > 0 ? 'Resolve destination conflicts first' : 'Import now';
 
   const trashSummary = document.getElementById('plan-trash-summary');
   trashSummary.hidden = !plan.delete_after_import;
   trashSummary.textContent = plan.delete_after_import
-    ? `${plan.source_trash_candidates.length.toLocaleString()} source files are marked as candidates for OS Trash after a future import verifies successfully. This plan does not move or remove files.`
+    ? `${plan.source_trash_candidates.length.toLocaleString()} selected source files will be moved to the system Trash only after every destination copy and source duplicate passes verification.`
     : 'Source files will remain in place after import.';
 
   const items = document.getElementById('plan-items');
@@ -422,18 +511,73 @@ function renderImportPlan(plan) {
     const source = document.createElement('span');
     source.textContent = item.source;
     const destination = document.createElement('span');
-    destination.textContent = item.destination;
+    destination.textContent = `${item.destination} · ${item.metadata_source}`;
     row.append(source, destination);
     if (item.destination_conflict) {
       const conflict = document.createElement('strong');
       conflict.textContent = 'Destination already exists — will not overwrite';
       row.appendChild(conflict);
+    } else if (item.destination_already_verified) {
+      const existing = document.createElement('strong');
+      existing.className = 'existing-copy-note';
+      existing.textContent = 'Already present — content matches and will be reused';
+      row.appendChild(existing);
     }
     items.appendChild(row);
   });
   document.getElementById('plan-items-note').textContent = plan.items.length > displayItems.length
     ? `Showing first ${displayItems.length} of ${plan.items.length.toLocaleString()} planned files.`
     : `${plan.items.length.toLocaleString()} planned files.`;
+}
+
+async function executeImport() {
+  if (!currentPlan || !activeScanId) return;
+  const deletesSources = Boolean(currentPlan.delete_after_import);
+  if (deletesSources && !window.confirm(`Import and verify ${currentPlan.files_to_import} file(s), then move ${currentPlan.source_trash_candidates.length} selected source file(s) to the system Trash?`)) return;
+  if (!deletesSources && !window.confirm(`Copy and verify ${currentPlan.files_to_import} file(s) into ${currentPlan.destination}?`)) return;
+  const button = document.getElementById('execute-import');
+  const status = document.getElementById('import-execution-status');
+  button.disabled = true;
+  status.hidden = false;
+  status.textContent = 'Import is running… source files remain untouched until all destination copies pass verification.';
+  try {
+    const response = await fetch(`/api/scans/${activeScanId}/imports`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plan_id: currentPlan.plan_id, confirm_trash: deletesSources })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || 'Could not start import');
+    pollImport(data.import_id);
+  } catch (error) {
+    status.textContent = error.message;
+    button.disabled = false;
+  }
+}
+
+async function pollImport(importId) {
+  const status = document.getElementById('import-execution-status');
+  try {
+    const response = await fetch(`/api/imports/${importId}`, { cache: 'no-store' });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || 'Could not read import status');
+    if (data.status === 'running') {
+      status.textContent = `${data.stage || 'Importing'}${data.total ? ` · ${data.completed} / ${data.total}` : ''}${data.current_path ? ` · ${data.current_path}` : ''}`;
+      window.setTimeout(() => pollImport(importId), 900);
+      return;
+    }
+    const button = document.getElementById('execute-import');
+    button.disabled = false;
+    if (data.status === 'failed') {
+      status.textContent = `Import stopped: ${data.error}. Source cleanup did not start; inspect the destination before retrying.`;
+      return;
+    }
+    const result = data.result;
+    status.textContent = `Copied and verified ${result.copied_files.length} file(s); reused ${result.already_present.length} identical destination file(s). Moved ${result.trashed_sources.length} source file(s) to Trash; ${result.source_files_preserved} source file(s) remain.` +
+      (result.trash_errors.length ? ` Trash could not accept ${result.trash_errors.length} file(s).` : '');
+  } catch (error) {
+    status.textContent = error.message;
+    document.getElementById('execute-import').disabled = false;
+  }
 }
 
 function downloadPlan() {
@@ -562,6 +706,7 @@ document.getElementById('clear-source-folders').addEventListener('click', () => 
   locationsInput.dispatchEvent(new Event('input'));
 });
 document.getElementById('build-import-plan').addEventListener('click', buildImportPlan);
+document.getElementById('auto-select-and-build').addEventListener('click', autoSelectPreferredCopies);
 document.getElementById('download-plan').addEventListener('click', downloadPlan);
 workflowMode.addEventListener('change', updateWorkflowMode);
 locationsInput.addEventListener('input', handleSourcePathsChanged);
@@ -569,6 +714,8 @@ destinationInput.addEventListener('input', () => {
   persistPaths();
   invalidatePlan();
 });
+importNameInput.addEventListener('input', () => { persistPaths(); invalidatePlan(); });
+document.getElementById('execute-import').addEventListener('click', executeImport);
 document.getElementById('delete-after-import').addEventListener('change', invalidatePlan);
 document.getElementById('remember-paths').addEventListener('change', persistPaths);
 restorePaths();

@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from photovault.core import analyze_locations, build_import_plan, build_report
+from photovault.core import analyze_locations, build_import_plan, build_report, execute_import
 from photovault.core.models import AnalysisResult
 from photovault.platform.folder_dialog import select_folder
 from photovault.web.preview import PreviewUnavailable, render_preview
@@ -31,6 +31,8 @@ CURRENT_SCAN: Dict[str, Any] = {
     "report": None,
     "error": None,
 }
+IMPORT_PLANS: Dict[str, Dict[str, Any]] = {}
+CURRENT_IMPORT: Dict[str, Any] = {"id": None, "scan_id": None, "status": "idle", "stage": None, "completed": 0, "total": 0, "current_path": None, "result": None, "error": None}
 
 app = FastAPI(
     title="PhotoVault Local",
@@ -54,6 +56,12 @@ class ImportPlanRequest(BaseModel):
     extensions: List[str] = Field(default_factory=list)
     preferred_files: Dict[int, int] = Field(default_factory=dict)
     delete_after_import: bool = False
+    import_name: str = ""
+
+
+class ImportExecuteRequest(BaseModel):
+    plan_id: str
+    confirm_trash: bool = False
 
 
 def _scan_in_background(scan_id: str, locations: List[str]) -> None:
@@ -102,6 +110,22 @@ def _require_scan(scan_id: str) -> AnalysisResult:
         return CURRENT_SCAN["result"]
 
 
+def _run_import(import_id: str, plan_id: str, confirm_trash: bool) -> None:
+    def progress(stage: str, completed: int, total: int, path: str) -> None:
+        with STATE_LOCK:
+            if CURRENT_IMPORT["id"] == import_id:
+                CURRENT_IMPORT.update(stage=stage, completed=completed, total=total, current_path=path)
+    try:
+        result = execute_import(IMPORT_PLANS[plan_id], confirm_trash=confirm_trash, on_progress=progress)
+        with STATE_LOCK:
+            if CURRENT_IMPORT["id"] == import_id:
+                CURRENT_IMPORT.update(status="complete", stage="complete", result=result, error=None)
+    except Exception as error:
+        with STATE_LOCK:
+            if CURRENT_IMPORT["id"] == import_id:
+                CURRENT_IMPORT.update(status="failed", stage="failed", error=str(error))
+
+
 @app.get("/")
 def home() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
@@ -125,8 +149,11 @@ def start_scan(request: ScanRequest, background_tasks: BackgroundTasks) -> Dict[
         raise HTTPException(status_code=422, detail="Enter at least one folder or file path")
 
     with STATE_LOCK:
+        if CURRENT_IMPORT["status"] == "running":
+            raise HTTPException(status_code=409, detail="Wait for the import to finish before starting another scan")
         if CURRENT_SCAN["status"] == "running":
             raise HTTPException(status_code=409, detail="A scan is already running")
+        IMPORT_PLANS.clear()
         scan_id = uuid.uuid4().hex
         CURRENT_SCAN.update(
             {
@@ -188,15 +215,53 @@ def scan_report(scan_id: str) -> Dict[str, Any]:
 def create_import_plan(scan_id: str, request: ImportPlanRequest) -> Dict[str, Any]:
     result = _require_scan(scan_id)
     try:
-        return build_import_plan(
+        plan = build_import_plan(
             result,
             destination=request.destination,
             extensions=request.extensions,
             preferred_files=request.preferred_files,
             delete_after_import=request.delete_after_import,
+            import_name=request.import_name,
         )
+        plan_id = uuid.uuid4().hex
+        plan["_scan_id"] = scan_id
+        with STATE_LOCK:
+            IMPORT_PLANS[plan_id] = plan
+        response = {key: value for key, value in plan.items() if key != "_scan_id"}
+        response["plan_id"] = plan_id
+        return response
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/scans/{scan_id}/imports", status_code=202)
+def start_import(scan_id: str, request: ImportExecuteRequest, background_tasks: BackgroundTasks) -> Dict[str, str]:
+    _require_scan(scan_id)
+    with STATE_LOCK:
+        if CURRENT_IMPORT["status"] == "running":
+            raise HTTPException(status_code=409, detail="An import is already running")
+        plan = IMPORT_PLANS.get(request.plan_id)
+        if plan is None:
+            raise HTTPException(status_code=404, detail="Import plan not found; build a new plan")
+        if plan.get("_scan_id") != scan_id:
+            raise HTTPException(status_code=422, detail="Import plan does not belong to this scan")
+        if plan.get("delete_after_import") and not request.confirm_trash:
+            raise HTTPException(status_code=422, detail="Confirm moving source files to the system Trash")
+        import_id = uuid.uuid4().hex
+        CURRENT_IMPORT.update(id=import_id, scan_id=scan_id, status="running", stage="starting", completed=0, total=0, current_path=None, result=None, error=None)
+    background_tasks.add_task(_run_import, import_id, request.plan_id, request.confirm_trash)
+    return {"import_id": import_id, "status": "running"}
+
+
+@app.get("/api/imports/{import_id}")
+def import_status(import_id: str) -> Dict[str, Any]:
+    with STATE_LOCK:
+        if CURRENT_IMPORT["id"] != import_id:
+            raise HTTPException(status_code=404, detail="Import not found")
+        return {"import_id": import_id, "status": CURRENT_IMPORT["status"],
+                "stage": CURRENT_IMPORT["stage"], "completed": CURRENT_IMPORT["completed"],
+                "total": CURRENT_IMPORT["total"], "current_path": CURRENT_IMPORT["current_path"],
+                "result": CURRENT_IMPORT["result"], "error": CURRENT_IMPORT["error"]}
 
 
 @app.delete("/api/scans/{scan_id}")
@@ -209,6 +274,11 @@ def clear_scan(scan_id: str) -> Dict[str, str]:
                 status_code=409,
                 detail="Wait for the scan to finish before clearing it",
             )
+        if CURRENT_IMPORT["status"] == "running" and CURRENT_IMPORT["scan_id"] == scan_id:
+            raise HTTPException(status_code=409, detail="Wait for the import to finish before clearing the report")
+        for plan_id, plan in list(IMPORT_PLANS.items()):
+            if plan.get("_scan_id") == scan_id:
+                IMPORT_PLANS.pop(plan_id, None)
         CURRENT_SCAN.update(
             {
                 "id": None,

@@ -1,6 +1,6 @@
 # PhotoVault
 
-PhotoVault is a cross-platform, read-only tool for cataloging selected photo storage locations and finding exact duplicate files. It treats files as bytes, so camera RAW formats can be scanned and compared without decoding them.
+PhotoVault is a cross-platform tool for cataloging selected photo storage locations, finding exact duplicate files, and importing selected files into an organized library. It treats file contents as bytes, so camera RAW formats can be scanned and compared without decoding them.
 
 The reusable Python backend is separate from its command-line and local web front ends. Native macOS and Windows applications can be added later and reuse the same core.
 
@@ -9,7 +9,7 @@ The reusable Python backend is separate from its command-line and local web fron
 - Python 3.9 or newer
 - macOS or Windows (Linux can also run the current core)
 
-The local web interface uses FastAPI, Uvicorn, and Pillow. Duplicate detection itself works on file bytes and does not need image-decoding support.
+The local web interface uses FastAPI, Uvicorn, and Pillow. Import organization reads EXIF metadata with ExifRead, and optional post-import cleanup uses Send2Trash to use the operating system Trash/Recycle Bin.
 
 Install the web interface dependencies in a virtual environment:
 
@@ -35,7 +35,7 @@ On Windows:
 py run.py "D:\Photos" "E:\Backup\Photos"
 ```
 
-PhotoVault scans all regular files, regardless of extension. It hashes same-size candidates with SHA-256 and reports exact byte-for-byte matches. It does not move, rename, or delete files.
+PhotoVault scans regular files regardless of extension, while ignoring common operating-system clutter such as `.DS_Store`, `Thumbs.db`, `desktop.ini`, AppleDouble `._*` files, and known system metadata directories. It hashes same-size candidates with SHA-256 and reports exact byte-for-byte matches.
 
 To start the local web interface:
 
@@ -45,7 +45,7 @@ python3 run.py --web
 
 The page opens at `http://127.0.0.1:8765`. Choose source folders with the native folder picker or enter one path per line; mounted disks work by their mount paths. The optional path memory stores source and destination paths in this browser profile. Scans and plans stay in memory until you start another scan or close the app. The browser interface shows previews when Pillow can decode a format, and you can download the current report as JSON.
 
-Choose **Prepare an import plan** to select an output folder, filter by file type, and choose which copy to import from each exact-duplicate group. The preview preserves each source folder and its relative subfolders. **Delete source files after import** marks selected files as candidates for the OS Trash after a later import is successfully verified. The current version only previews this plan; it does not copy or move files.
+Choose **Prepare an import plan** to select an output folder, filter by file type, and choose which copy to import from each exact-duplicate group. Photos, video, and audio are organized under `year/month/camera/filename`; photos use EXIF capture details when available, while missing dates use file modified time and missing camera names use the import name. Matching sidecars such as XMP are placed beside their media. Other files go under `no-multimedia/<format>/` while preserving source subfolders. Build and review the dry run, then explicitly choose **Import now** to copy and verify files. Identical destination files from a previous run are reused; different destination files are never overwritten. If **Delete source files after import** is selected, included source files (including duplicate copies skipped at the destination) are sent to the OS Trash only after all destination copies and source copies pass content checks and you confirm the action. Filtered files stay in place.
 
 For camera RAW previews, install the optional decoder set:
 

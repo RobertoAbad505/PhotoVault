@@ -1,3 +1,5 @@
 fastapi>=0.110
 uvicorn>=0.27
 Pillow>=10.0
+exifread>=3.3.2
+send2trash>=2.1.0
